@@ -52,6 +52,8 @@ def main():
         guard.initialize()
         install_tool_guard(helpers, guard)
         from . import server
+        if os.getenv("QLIK_MCP_CATALOG_ENABLED", "").lower() == "true":
+            from .tools import catalog  # noqa: F401; registers with the caller's guard
         import uvicorn
         app = server.mcp.streamable_http_app()
         instance = uvicorn.Server(uvicorn.Config(
