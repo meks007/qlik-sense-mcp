@@ -1,0 +1,2 @@
+# Install the Qlik MCP package first. This is the additional runtime dependency.
+PyMySQL>=1.1.1,<2
