@@ -8,6 +8,7 @@ from uuid import UUID
 
 FIELDS = ('summary', 'aliases', 'example_questions', 'exclusions', 'preferred_source')
 CATALOG_CAP = 500
+VISIBILITY_CHECK_CAP = 12
 
 
 def deployment():
@@ -32,7 +33,7 @@ def db():
     conn = pymysql.connect(
         **network, user=os.environ['QLIK_ADMIN_DB_USER'],
         password=os.environ['QLIK_ADMIN_DB_PASSWORD'],
-        database=os.environ['QLIK_ADMIN_DB_NAME'], charset='utf8mb4',
+        database=os.environ['QLIK_ADMIN_DB_NAME'], charset='utf8mb4', binary_prefix=True,
         cursorclass=pymysql.cursors.DictCursor, connect_timeout=3,
         read_timeout=4, write_timeout=4, autocommit=False,
     )
@@ -84,7 +85,7 @@ def recommend(query, entries, repo):
     hits.sort(key=lambda hit: (-hit[0], hit[1]))
     result = []
     unavailable = False
-    for _, aid, row, matched in hits:
+    for _, aid, row, matched in hits[:VISIBILITY_CHECK_CAP]:
         meta = repo.get_app_by_id(app_guid(aid))
         if not isinstance(meta, dict) or meta.get('error'):
             error = str(meta.get('error', '')) if isinstance(meta, dict) else ''
