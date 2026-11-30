@@ -1,6 +1,6 @@
 # Docker and an external reverse proxy
 
-The checked-in [Dockerfile](../Dockerfile) builds **one image** with the incoming JWT gateway, web admin, and MariaDB driver. The image defaults to the gateway. Run a second container from the same image for the admin GUI; do not run both services in the same container. The checked-in `compose.yaml` starts only the gateway. The admin service is opt-in via the example below. MariaDB is not bundled or started by this image.
+The checked-in [Dockerfile](../Dockerfile) builds one image with the incoming JWT gateway, web admin, and MariaDB driver. The checked-in [compose.yaml](../compose.yaml) starts only `qlik-mcp` by default; the `admin` profile adds `qlik-admin` as a separate container from the same image. MariaDB is not started by this Compose project. Use Docker Compose v2.24 or newer for optional service env files.
 
 ## Request flow
 
@@ -16,11 +16,11 @@ flowchart LR
     Worker -->|"Read published catalog, if enabled"| DB
 ```
 
-All token workers run inside the MCP container and do not need the Docker socket. The optional admin service does not serve `/mcp`.
+All token workers run inside the MCP container and do not need the Docker socket. The admin service does not serve `/mcp`.
 
 ## Build and run the MCP gateway
 
-Check out this fork's feature branch on a host with Docker and Compose. Create a local `.env` alongside `compose.yaml`:
+Create a local `.env` alongside `compose.yaml`:
 
 ```dotenv
 QLIK_SERVER_URL=https://qlik.example.com/jwt
@@ -33,77 +33,57 @@ Replace the example Qlik virtual-proxy hostname. Do not put user JWTs in `.env`:
 
 ```sh
 docker compose config --quiet
-docker compose up -d --build
+docker compose up -d --build qlik-mcp
 docker compose ps
 docker compose logs --tail=100 qlik-mcp
 ```
 
-The image runs `qlik-sense-mcp-server` in incoming-JWT mode. It binds `0.0.0.0:8000` **inside the container**; bare-host incoming mode defaults to `127.0.0.1`. Legacy mode is unchanged. The image runs as UID/GID 10001, not root. Compose enables an init process, a read-only root filesystem, a writable temporary filesystem for worker sockets, dropped capabilities, and resource limits.
+The gateway binds `0.0.0.0:8000` **inside the container**; bare-host incoming mode defaults to `127.0.0.1`. Legacy mode is unchanged. The image runs as UID/GID 10001, not root. Compose enables an init process, a read-only root filesystem, a writable temporary filesystem for worker sockets, dropped capabilities, and resource limits.
 
-The gateway healthcheck expects HTTP 401 from an unauthenticated local request. It checks gateway availability without starting a Qlik session; it does not check Qlik reachability, licensing or permissions. It is not intended for legacy mode or the admin service.
+The gateway healthcheck expects HTTP 401 from an unauthenticated local request. It checks gateway availability without starting a Qlik session; it does not check Qlik reachability, licensing or permissions. The admin profile overrides that check with an HTTP GET of the sign-in page. That checks the GUI is responding, not MariaDB connectivity or token issuance.
 
 ## Optional: run the admin GUI and catalog in Docker
 
-This setup reuses `qlik-sense-mcp:local`, the image built by `docker compose build qlik-mcp`. No derivative Dockerfile or separate dependency install is needed. If you only need browser issuance and not `explain_apps`, omit the `qlik-mcp` override below.
+No second Dockerfile or Compose override is required for the standard setup. The admin profile uses the image built for `qlik-mcp`. If you only need browser issuance, leave the gateway catalog env file absent; `explain_apps` remains disabled.
 
-### 1. Prepare the existing MariaDB
+### 1. Prepare and connect the existing MariaDB
 
 Run [`admin/migrations/001_initial.sql`](../admin/migrations/001_initial.sql) once against a dedicated database using a migration account. The same SQL is included in the image at `/usr/share/qlik-mcp/migrations/001_initial.sql`; neither service applies it automatically. Keep the SQL view definer valid. Create separate runtime accounts with the grants in [MariaDB and service setup](ADMIN_PILOT.md#mariadb-and-service-setup); MCP needs `SELECT` only on `mcp_published_catalog` for this pilot. Do not grant the gateway write access.
 
-Attach the services to a restricted network that already contains MariaDB. The database hostname must resolve from the containers and match the database TLS certificate. Set `QLIK_ADMIN_DB_CA` to a mounted CA bundle if needed; enforce TLS on the database accounts. Do not publish MariaDB to the internet. Host `localhost` is not reachable as `localhost` from a container. A mounted local socket can also be used with `QLIK_ADMIN_DB_SOCKET` if your host permissions allow it.
+Compose puts both services on its default network. After the gateway starts, attach the existing MariaDB container to that network, unless it is already reachable on another approved private route. For example, for a Compose project named `qlik-mcp` and an existing container named `mariadb`:
 
-### 2. Add a local Compose override
-
-Save as `compose.admin.yaml` alongside `compose.yaml`. Replace `existing-mariadb-network` with the actual Docker network name. Adjust the example absolute host paths under `/etc/qlik-mcp`. Keep env files and signing keys outside Git and the build context. Bind the existing RSA signing key trusted by the Qlik JWT virtual proxy **only into the admin container**. It must be readable by the runtime UID/GID without making it publicly readable.
-
-```yaml
-services:
-  qlik-mcp:
-    env_file: [/etc/qlik-mcp/mcp-catalog.env]
-    environment:
-      QLIK_MCP_CATALOG_ENABLED: 'true'
-    networks: [default, mariadb-private]
-
-  qlik-admin:
-    image: qlik-sense-mcp:local
-    entrypoint: [python, -m, qlik_sense_mcp_server.web_admin]
-    healthcheck:
-      disable: true
-    init: true
-    restart: unless-stopped
-    env_file: [/etc/qlik-mcp/admin-private.env]
-    environment:
-      ADMIN_HOST: 0.0.0.0
-      ADMIN_PORT: '8001'
-      ADMIN_SIGNING_KEY_FILE: /run/qlik-signing-key.pem
-    volumes:
-      - /etc/qlik-mcp/qlik-signing-key.pem:/run/qlik-signing-key.pem:ro
-    ports:
-      - '127.0.0.1:8001:8001'
-    networks: [mariadb-private]
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: ['no-new-privileges:true']
-
-networks:
-  mariadb-private:
-    external: true
-    name: existing-mariadb-network
+```sh
+docker network connect --alias mariadb.example.internal qlik-mcp_default mariadb
 ```
 
-For a private MariaDB CA, add its read-only mount to **each service that uses it**, and set `QLIK_ADMIN_DB_CA` to the corresponding container path in that service's env file. Use the same `QLIK_CATALOG_DEPLOYMENT` and `QLIK_ADMIN_DB_NAME` in both env files, but different `QLIK_ADMIN_DB_USER` and `QLIK_ADMIN_DB_PASSWORD` values. Include `QLIK_ADMIN_DB_HOST` or `QLIK_ADMIN_DB_SOCKET` in each. Set `ADMIN_ORIGIN` to the admin HTTPS origin, with no route prefix, and put `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH` and optional signing settings only in `admin-private.env`; see [ADMIN_PILOT.md](ADMIN_PILOT.md) for hash generation and signing settings. Protect both env files and the key on disk; do not print resolved Compose configuration to logs.
+Use your actual project network, container name, and a DNS alias matching the database's TLS certificate. Set `QLIK_ADMIN_DB_HOST` to the alias. Do not publish MariaDB to the internet. Use verified TCP TLS and enforce TLS on the database accounts; for a private CA, mount its bundle read-only into each service that connects to MariaDB and set `QLIK_ADMIN_DB_CA` to the in-container path. Use a small local Compose override for custom CA or socket mounts. A socket deployment instead sets `QLIK_ADMIN_DB_SOCKET` and requires mounting the socket with suitable permissions. If you recreate the project network, reconnect the existing database container before testing the GUI again.
+
+### 2. Configure secrets and enable the admin profile
+
+Keep these files outside Git and the build context. Paths in the first column can be overridden in the project `.env` or shell:
+
+| Default host path | Path override | Contents |
+|---|---|---|
+| `/etc/qlik-mcp/admin-private.env` | `ADMIN_ENV_FILE` | `ADMIN_ORIGIN`, `ADMIN_USERNAME`, `ADMIN_PASSWORD_HASH`, and the admin MariaDB connection settings. See [ADMIN_PILOT.md](ADMIN_PILOT.md) for hash generation and optional signing settings. |
+| `/etc/qlik-mcp/qlik-signing-key.pem` | `ADMIN_SIGNING_KEY_PATH` | Existing RSA private key trusted by the Qlik JWT virtual proxy. Readable by UID/GID 10001; not publicly readable. Mounted read-only **only into `qlik-admin`**. |
+| `/etc/qlik-mcp/mcp-catalog.env` | `MCP_CATALOG_ENV_FILE` | Optional. Set `QLIK_MCP_CATALOG_ENABLED=true` and the read-only MariaDB connection settings. Never put admin credentials or signing settings in this file. |
+
+Each DB env file needs `QLIK_ADMIN_DB_NAME`, `QLIK_ADMIN_DB_USER`, `QLIK_ADMIN_DB_PASSWORD`, and `QLIK_ADMIN_DB_HOST` for TCP (or `QLIK_ADMIN_DB_SOCKET` for a mounted local socket). Set the same `QLIK_CATALOG_DEPLOYMENT` in both, if overriding the default `default`, and use different DB accounts. Set `ADMIN_ORIGIN` to the exact HTTPS browser origin, without a route prefix. Do not print resolved Compose configuration to logs.
+
+Once the network and files are ready, build the shared image and enable the profile:
 
 ```sh
 docker compose build qlik-mcp
-docker compose -f compose.yaml -f compose.admin.yaml config --quiet
-docker compose -f compose.yaml -f compose.admin.yaml up -d --no-build
-docker compose -f compose.yaml -f compose.admin.yaml ps
+docker compose --profile admin config --quiet
+docker compose --profile admin up -d --no-build
+docker compose --profile admin ps
 ```
+
+Keep the same Compose project name throughout. `qlik-admin` uses the locally built image and does not pull it from a registry. To stop only the admin service: `docker compose --profile admin stop qlik-admin`. Stop it explicitly before switching to gateway-only operation; removing the profile flag is not a stop command.
 
 ### 3. Route the admin hostname and test issuance
 
-With the reverse proxy on the same host, route the internal admin hostname to `http://127.0.0.1:8001`. Preserve the browser's `Origin` on POSTs; it must match `ADMIN_ORIGIN`. Enforce HTTPS, network access restrictions, request size and upload time limits. Do not cache, log, or automatically retry issuance requests or responses. If the proxy runs in Docker, use a separate proxy-facing network and a `qlik-admin:8001` upstream rather than publishing an admin port; do not put the proxy on the MariaDB network just for this. Run a single admin process; browser sign-in sessions are lost on restart.
+With the reverse proxy on the same host, route the internal admin hostname to `http://127.0.0.1:8001`, or the loopback port set via `ADMIN_PUBLISH_PORT`. Preserve the browser's `Origin` on POSTs; it must match `ADMIN_ORIGIN`. Enforce HTTPS, network access restrictions, request size and upload time limits. Do not cache, log, or automatically retry issuance requests or responses. If the proxy runs in Docker, use a separate proxy-facing network and a `qlik-admin:8001` upstream rather than publishing an admin port; do not attach the proxy to the database network just for this. Run a single admin process; browser sign-in sessions are lost on restart.
 
 Open the admin hostname and follow [GUI token issuance](AUTH_JWT.md#issue-with-the-admin-gui-pilot). The admin registry records issuance but is **not** an active gateway allowlist: renewal and early revocation are not supported in this pilot. Use only short-lived tokens you can safely leave valid until expiry.
 
@@ -141,6 +121,6 @@ Keep private keys, cert material and env files out of the image. Qlik TLS settin
 
 ## Capacity, restarts and verification
 
-Compose starts with a 16-token limit (upstream default: 128), 2 GiB memory, two CPUs and a PID limit. These are starting points, not sizing guarantees. Each distinct JWT creates a worker with Qlik clients and threads. Measure and adjust together. Start with one gateway replica; restarts and eviction invalidate session IDs. Clients must reinitialize. Replicas need consistent routing and use separate Qlik sessions; same-token conversations intentionally share Qlik selection state.
+Compose starts with a 16-token limit (upstream default: 128), 2 GiB gateway memory, two CPUs and a PID limit. These are starting points, not sizing guarantees. Each distinct JWT creates a worker with Qlik clients and threads. Measure and adjust together. Start with one gateway replica; restarts and eviction invalidate session IDs. Clients must reinitialize. Replicas need consistent routing and use separate Qlik sessions; same-token conversations intentionally share Qlik selection state.
 
 Docker builds need access to approved base images and Python dependencies. Pin approved versions for production. The image build checks installed dependency consistency and verifies that the installed web-admin module and database driver can be imported without configuration. Validate Docker build and Compose startup on the target host, then verify gateway-to-Qlik calls, MariaDB TLS, GUI issuance and catalog visibility with two real Qlik identities. See [INCOMING_JWT.md](INCOMING_JWT.md) and [ADMIN_PILOT.md](ADMIN_PILOT.md).
