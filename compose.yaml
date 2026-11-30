@@ -5,6 +5,10 @@ services:
     image: qlik-sense-mcp:local
     restart: unless-stopped
     init: true
+    env_file:
+      # Optional; contains only catalog settings and the read-only DB credentials.
+      - path: ${MCP_CATALOG_ENV_FILE:-/etc/qlik-mcp/mcp-catalog.env}
+        required: false
     environment:
       QLIK_MCP_MODE: incoming-jwt
       QLIK_SERVER_URL: "${QLIK_SERVER_URL:?Set QLIK_SERVER_URL to the Qlik JWT virtual proxy URL}"
@@ -34,6 +38,55 @@ services:
     pids_limit: 256
     mem_limit: 2g
     cpus: 2.0
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  qlik-admin:
+    profiles: [admin]
+    image: qlik-sense-mcp:local
+    # Build qlik-mcp first; the GUI uses the same local image.
+    pull_policy: never
+    entrypoint: [python, -m, qlik_sense_mcp_server.web_admin]
+    restart: unless-stopped
+    init: true
+    env_file:
+      # Required by the app when the admin profile actually runs.
+      - path: ${ADMIN_ENV_FILE:-/etc/qlik-mcp/admin-private.env}
+        required: false
+    environment:
+      ADMIN_HOST: 0.0.0.0
+      ADMIN_PORT: "8001"
+      ADMIN_SIGNING_KEY_FILE: /run/qlik-signing-key.pem
+    volumes:
+      - type: bind
+        source: ${ADMIN_SIGNING_KEY_PATH:-/etc/qlik-mcp/qlik-signing-key.pem}
+        target: /run/qlik-signing-key.pem
+        read_only: true
+        bind:
+          create_host_path: false
+    # Keep the admin backend private. Terminate HTTPS at the reverse proxy.
+    ports:
+      - "127.0.0.1:${ADMIN_PUBLISH_PORT:-8001}:8001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,noexec,size=32m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 512m
+    healthcheck:
+      # Override the image's gateway-only health check. This tests HTTP liveness,
+      # not MariaDB connectivity or token issuance.
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     logging:
       driver: json-file
       options:
